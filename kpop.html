@@ -38,8 +38,10 @@
     /* 플레이어 */
     #videoWrap {width: 100%; aspect-ratio: 16 / 9; background: #000; position: relative;}
     #ytplayer, #videoWrap iframe {width: 100%; height: 100%; border: 0;}
-    #videoFallback {position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; text-align: center; color: #cfcfe0; font-size: 0.85rem;}
+    #videoFallback {position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; text-align: center; color: #cfcfe0; font-size: 0.85rem; background: #000;}
     #videoFallback a {color: #7fd7ff;}
+    #videoStatus {display: none; padding: 8px 12px; text-align: center; font-size: 0.8rem; color: #ffd98a; background: rgba(255,176,0,0.12);}
+    #ytLink {color: #9a9ab0; font-size: 0.72rem; text-decoration: none; white-space: nowrap;}
     .pbar {display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: rgba(255,255,255,0.04);}
     .pbar .ptitle {flex: 1; min-width: 0;}
     .pbar .ptitle .t {font-size: 0.92rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;}
@@ -126,14 +128,16 @@
           <div class="t" id="pTitle" style="font-size:0.95rem;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">곡</div>
           <div class="g" id="pGroup" style="font-size:0.7rem;color:#9a9ab0;">그룹</div>
         </div>
+        <a id="ytLink" href="#" target="_blank" rel="noopener">YouTube ↗</a>
       </div>
       <div id="videoWrap">
         <div id="ytplayer"></div>
         <div id="videoFallback">
-          <div>이 화면에서는 MV가 임베드되지 않아요.</div>
+          <div id="fallbackMsg"></div>
           <a id="fallbackLink" href="#" target="_blank" rel="noopener">YouTube에서 열기 ↗</a>
         </div>
       </div>
+      <div id="videoStatus"></div>
       <div class="pbar">
         <div class="ptitle"><div class="t">가사</div><div class="g" id="lyricHint">노래방처럼 하이라이트</div></div>
         <button id="editBtn">가사 편집</button>
@@ -287,29 +291,88 @@
       ytReady = true;
       if (pendingVideo) loadVideo(pendingVideo);
     };
-    (function loadYTApi() {
+    var apiFailed = false;
+    function loadYTApi() {
+      apiFailed = false;
       var s = document.createElement('script');
       s.src = 'https://www.youtube.com/iframe_api';
-      s.onerror = function() { showFallback(); };
+      s.onerror = function() {
+        apiFailed = true;
+        if (pendingVideo) showFallback('YouTube에 연결하지 못했어요. 인터넷이나 광고 차단 설정을 확인해 주세요.');
+      };
       document.head.appendChild(s);
-    })();
-
-    function showFallback() {
-      document.getElementById('videoFallback').style.display = 'flex';
     }
+    loadYTApi();
+
+    function showFallback(msg) {
+      document.getElementById('fallbackMsg').textContent = msg;
+      document.getElementById('videoFallback').style.display = 'flex';
+      videoFailed = true;
+    }
+    function hideFallback() {
+      document.getElementById('videoFallback').style.display = 'none';
+      videoFailed = false;
+    }
+
+    var playerReady = false, videoFailed = false, loadStartedAt = 0;
     function loadVideo(vid) {
-      document.getElementById('fallbackLink').href = 'https://www.youtube.com/watch?v=' + vid;
-      if (!ytReady || !window.YT || !YT.Player) { pendingVideo = vid; return; }
-      pendingVideo = null;
-      if (ytPlayer) {
-        ytPlayer.loadVideoById(vid);
-      } else {
+      hideFallback();
+      document.getElementById('fallbackLink').href = document.getElementById('ytLink').href = 'https://www.youtube.com/watch?v=' + vid;
+      loadStartedAt = Date.now();
+      if (!ytReady || !window.YT || !YT.Player) {
+        pendingVideo = vid;
+        if (apiFailed) loadYTApi();
+        return;
+      }
+      if (!ytPlayer) {
+        pendingVideo = null;
         ytPlayer = new YT.Player('ytplayer', {
           videoId: vid,
-          playerVars: {playsinline: 1, rel: 0, modestbranding: 1},
-          events: {}
+          playerVars: {autoplay: 1, playsinline: 1, rel: 0, modestbranding: 1},
+          events: {
+            onReady: function() {
+              playerReady = true;
+              hideFallback();   // 늦게라도 열리면 '열리지 않아요' 안내를 걷어냄
+              if (pendingVideo) loadVideo(pendingVideo);                          // 준비 중에 다른 곡을 고름
+              else if (playerView.classList.contains('hidden')) ytPlayer.stopVideo(); // 준비 중에 뒤로 나감
+            },
+            onError: function(e) {
+              showFallback(e.data === 100 ? '이 영상은 YouTube에서 삭제됐어요.'
+                : (e.data === 101 || e.data === 150) ? '이 영상은 YouTube에서만 볼 수 있어요.'
+                : '영상을 재생하지 못했어요. (오류 ' + e.data + ')');
+            }
+          }
         });
+      } else if (!playerReady) {
+        pendingVideo = vid;
+      } else {
+        pendingVideo = null;
+        ytPlayer.loadVideoById(vid);
       }
+    }
+    function playerState() {
+      try { return (playerReady && ytPlayer.getPlayerState) ? ytPlayer.getPlayerState() : null; }
+      catch (e) { return null; }
+    }
+    // 본 영상이 재생 중이거나 일시정지일 때만 true. 광고 중에는 상태가 -1인데
+    // getCurrentTime()은 광고 시간을 돌려주므로, 그 시간을 가사에 쓰면 안 된다.
+    function inSong() {
+      var s = playerState();
+      return s === 1 || s === 2;
+    }
+    // 영상 아래 안내 문구: 광고 중 / 눌러서 재생 / 연결 안 됨
+    function updateVideoStatus() {
+      var el = document.getElementById('videoStatus'), s = playerState(), waited = Date.now() - loadStartedAt, msg = '';
+      if (!videoFailed && !playerReady && waited > 12000) {
+        showFallback('YouTube 영상이 열리지 않아요. 인터넷이나 광고 차단 설정을 확인해 주세요.');
+      }
+      if (!videoFailed) {
+        if (s === -1 && curTime() > 0.3) msg = '📢 YouTube 광고 중이에요. 끝나면 노래가 시작돼요.';
+        else if (s === 5 || (s === -1 && waited > 4000)) msg = '▶ 영상을 한 번 눌러서 재생해 주세요.';
+        else if (s === null || s === -1) msg = '영상 불러오는 중…';
+      }
+      if (el.textContent !== msg) el.textContent = msg;
+      el.style.display = msg ? 'block' : 'none';
     }
     function curTime() {
       try { return (ytPlayer && ytPlayer.getCurrentTime) ? ytPlayer.getCurrentTime() : 0; }
@@ -557,6 +620,8 @@
     document.getElementById('playerBack').addEventListener('click', function() {
       exitSync();
       exitAdjust();
+      pendingVideo = null;
+      if (playerReady) ytPlayer.stopVideo();   // 목록으로 나가면 소리가 계속 나지 않게
       showView(songsView);
     });
 
@@ -674,7 +739,7 @@
       saveLyrics();
     }
     document.getElementById('tapBtn').addEventListener('click', function() {
-      if (!syncMode || syncIdx >= L.lines.length) return;
+      if (!syncMode || syncIdx >= L.lines.length || !inSong()) return;
       stampLine(syncIdx, curTime());
       syncIdx++;
       refreshSyncTags();
@@ -700,6 +765,7 @@
 
     // 가사 줄 클릭: 싱크 모드면 그 줄에 현재시간 찍기, 재생 모드면 그 지점으로 이동
     function onLineClick(i) {
+      if (!inSong()) return;   // 광고 중이거나 아직 시작 전이면 시간을 믿을 수 없음
       if (L.auto) {   // 자동 가사: 조절 중이면 '지금 이 줄'로 싱크 맞춤, 아니면 그 줄로 이동
         if (adjMode) setOffset(curTime() - L.times[i]);
         else seekTo(Math.max(0, L.times[i] + offset));
@@ -718,8 +784,9 @@
     // ---------- 하이라이트 루프 ----------
     setInterval(function() {
       if (playerView.classList.contains('hidden')) return;
+      updateVideoStatus();
       tryAutoOffset();
-      updateHighlight(curTime() - (L.auto ? offset : 0));
+      if (inSong()) updateHighlight(curTime() - (L.auto ? offset : 0));
     }, 120);
 
     // 테스트/디버그용 노출
