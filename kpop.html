@@ -65,6 +65,15 @@
     #syncBar .row {display: flex; gap: 8px;}
     #syncBar .row button {flex: 1; background: rgba(255,255,255,0.1); border: none; color: #f0f0f5; border-radius: 8px; padding: 9px; font-size: 0.8rem; cursor: pointer; font-family: inherit;}
 
+    /* 자동 가사 싱크 조절 바 */
+    #adjBar {display: none; flex-direction: column; gap: 8px; padding: 10px 14px 14px; background: rgba(46,200,255,0.08); border-top: 1px solid rgba(46,200,255,0.3);}
+    #adjBar.show {display: flex;}
+    #adjBar .info {font-size: 0.75rem; color: #9fdcff; text-align: center; line-height: 1.55;}
+    #adjBar .row {display: flex; gap: 8px;}
+    #adjBar .row button {flex: 1; background: rgba(255,255,255,0.1); border: none; color: #f0f0f5; border-radius: 8px; padding: 10px; font-size: 0.82rem; cursor: pointer; font-family: inherit;}
+    #adjBar .row button.primary {background: #2ec8ff; color: #062a3a; font-weight: 800;}
+    .lyric-src {font-size: 0.66rem; color: #5f5f78; padding-top: 18px;}
+
     /* 편집 오버레이 */
     .overlay {position: absolute; inset: 0; background: rgba(0,0,0,0.6); display: flex; align-items: center; justify-content: center; padding: 16px; box-sizing: border-box; z-index: 20;}
     .overlay.hidden {display: none;}
@@ -140,13 +149,24 @@
           <button id="syncDone">완료</button>
         </div>
       </div>
+      <div id="adjBar">
+        <div class="info" id="adjInfo"></div>
+        <div class="row">
+          <button id="adjMinus">◀ 가사 앞당기기 0.5초</button>
+          <button id="adjPlus">가사 늦추기 0.5초 ▶</button>
+        </div>
+        <div class="row">
+          <button id="adjAuto">자동 맞춤 다시</button>
+          <button class="primary" id="adjDone">완료</button>
+        </div>
+      </div>
     </section>
 
     <!-- 가사 편집 오버레이 -->
     <div class="overlay hidden" id="editorOverlay">
       <div class="sheet">
         <h2>가사 입력</h2>
-        <p>가사를 한 줄씩 붙여넣으세요. 저장 후 <b>탭 싱크</b>로 타이밍을 맞추면 노래방처럼 하이라이트돼요. (기기에만 저장됩니다)</p>
+        <p>자동 가사가 없거나 틀리면 여기서 직접 고칠 수 있어요. 한 줄에 한 소절씩 넣고 저장하세요. (기기에만 저장됩니다)<br>모두 지우고 저장하면 다시 자동 가사를 불러와요.</p>
         <textarea id="lyricInput" placeholder="여기에 가사를 붙여넣으세요&#10;한 줄에 한 소절"></textarea>
         <div class="btns">
           <button class="cancel" id="editCancel">취소</button>
@@ -315,6 +335,139 @@
       localStorage.setItem(lyricKey(curSong.v), JSON.stringify(L));
     }
 
+    // ---------- 자동 가사 ----------
+    // 가사는 이 파일에 들어 있지 않고, 곡을 열 때 공개 싱크 가사 DB(LRCLIB)에서 받아와
+    // 이 기기에만 저장한다. 받은 가사의 시간은 공식 음원 기준이라 영상과는 offset만큼 차이가 난다.
+    // (영상 시간 = 음원 시간 + offset)
+    var LYRIC_ARTISTS = {
+      "IVE": ["IVE", "아이브"], "BLACKPINK": ["BLACKPINK", "블랙핑크"],
+      "A2O LITE · NEON": ["A2O LITE", "A2O", "에이투오"], "ILLIT": ["ILLIT", "아일릿"],
+      "RESCENE": ["RESCENE", "리센느"], "aespa": ["aespa", "에스파"],
+      "Hearts2Hearts": ["Hearts2Hearts", "하츠투하츠"], "KiiiKiii": ["KiiiKiii", "키키"],
+      "BABYMONSTER": ["BABYMONSTER", "베이비몬스터"],
+      "i-dle": ["i-dle", "(G)I-DLE", "(여자)아이들", "아이들"]
+    };
+
+    // 검색어 후보: '(신곡 …)', '(… ver.)' 같은 안내 문구는 빼고, '한글 (English)'이면 각각도 시도
+    function titleCandidates(t) {
+      var s = t.replace(/\s*\([^)]*(신곡|뮤직비디오|퍼포먼스|ver\.|무대)[^)]*\)/g, '').trim();
+      var out = [s], m = s.match(/^(.*?)\s*\((.*)\)\s*$/);
+      if (m) { out.push(m[1].trim()); out.push(m[2].trim()); }
+      return out.filter(function(x, i, a) { return x && a.indexOf(x) === i; });
+    }
+
+    // "[mm:ss.xx] 가사" 형식(LRC) → {lines, times}
+    function parseLRC(text) {
+      var rows = [];
+      text.split('\n').forEach(function(line) {
+        var re = /\[(\d+):(\d+(?:\.\d+)?)\]/g, m, stamps = [], end = 0;
+        while ((m = re.exec(line))) { stamps.push(parseInt(m[1], 10) * 60 + parseFloat(m[2])); end = re.lastIndex; }
+        var words = line.slice(end).trim();
+        if (!stamps.length || !words) return;
+        stamps.forEach(function(t) { rows.push({t: t, s: words}); });
+      });
+      rows.sort(function(a, b) { return a.t - b.t; });
+      return {lines: rows.map(function(r) { return r.s; }), times: rows.map(function(r) { return r.t; })};
+    }
+
+    async function fetchAutoLyrics(g, title) {
+      var al = LYRIC_ARTISTS[g.en] || [g.en];
+      var artistOk = function(name) {
+        var n = (name || '').toLowerCase();
+        return al.some(function(a) { return n.indexOf(a.toLowerCase()) >= 0; });
+      };
+      var cs = titleCandidates(title);
+      for (var i = 0; i < cs.length; i++) {
+        var urls = [
+          'https://lrclib.net/api/search?track_name=' + encodeURIComponent(cs[i]) + '&artist_name=' + encodeURIComponent(al[0]),
+          'https://lrclib.net/api/search?q=' + encodeURIComponent(al[0] + ' ' + cs[i])
+        ];
+        for (var u = 0; u < urls.length; u++) {
+          try {
+            var res;
+            try { res = await (await fetch(urls[u])).json(); }
+            catch (e1) { res = await (await fetch(urls[u])).json(); }   // 일시적 실패면 한 번 더
+            var hit = res.find(function(x) { return x.syncedLyrics && artistOk(x.artistName); });
+            if (hit) {
+              var p = parseLRC(hit.syncedLyrics);
+              if (p.lines.length) { p.dur = hit.duration || 0; return p; }
+            }
+          } catch (e) {}
+        }
+      }
+      return null;
+    }
+
+    var offset = 0, offsetPending = false;
+    function offsetKey(v) { return 'kpop_offset_' + v; }
+    function loadOffset(v) {
+      var x = parseFloat(localStorage.getItem(offsetKey(v)));
+      return isNaN(x) ? null : x;
+    }
+    function saveOffset() { if (curSong) localStorage.setItem(offsetKey(curSong.v), String(offset)); }
+
+    // 직접 넣은 가사가 있으면 그것을, 없으면 자동 가사를 사용
+    function loadSongLyrics(g, song) {
+      offset = 0; offsetPending = false; lastActive = -1;
+      var manual = loadLyrics(song.v);
+      if (manual.lines.length) {
+        L = manual; L.auto = false;
+        renderLyrics(); updateLyricHint();
+        return;
+      }
+      var apply = function(p) {
+        L = {lines: p.lines, times: p.times, auto: true, dur: p.dur};
+        var saved = loadOffset(song.v);
+        if (saved != null) offset = saved; else offsetPending = true;
+        lastActive = -1;
+        renderLyrics(); updateLyricHint();
+      };
+      var cached = null;
+      try { cached = JSON.parse(localStorage.getItem('kpop_auto_' + song.v)); } catch (e) {}
+      if (cached && cached.lines && cached.lines.length) { apply(cached); return; }
+
+      L = {lines: [], times: [], loading: true};
+      renderLyrics(); updateLyricHint();
+      var v = song.v;
+      fetchAutoLyrics(g, song.t).then(function(p) {
+        if (!curSong || curSong.v !== v) return;   // 그사이 다른 곡으로 이동함
+        if (!p) {
+          L = {lines: [], times: [], notFound: true};
+          renderLyrics(); updateLyricHint();
+          return;
+        }
+        try { localStorage.setItem('kpop_auto_' + v, JSON.stringify(p)); } catch (e) {}
+        apply(p);
+      });
+    }
+
+    // 영상 길이와 음원 길이를 비교해 첫 싱크를 자동으로 잡음:
+    // 영상이 음원보다 길면 그만큼 앞에 인트로가 있다고 보고 가사를 늦춘다.
+    function tryAutoOffset() {
+      if (!L.auto || !offsetPending || !ytPlayer || !ytPlayer.getDuration) return;
+      try {
+        var vd = ytPlayer.getVideoData && ytPlayer.getVideoData();
+        if (vd && vd.video_id && vd.video_id !== curSong.v) return;   // 아직 이전 영상 정보
+        var D = ytPlayer.getDuration();
+        if (!D) return;
+        var diff = L.dur ? D - L.dur : 0;
+        offset = diff > 3 ? Math.min(60, Math.round((diff - 1) * 2) / 2) : 0;
+        offsetPending = false;
+        lastActive = -1;
+        updateLyricHint();
+        if (adjMode) updateAdjInfo();
+      } catch (e) {}
+    }
+
+    function updateLyricHint() {
+      var h = document.getElementById('lyricHint');
+      syncBtn.textContent = L.auto ? '싱크 조절' : '탭 싱크';
+      if (L.loading) h.textContent = '가사 불러오는 중…';
+      else if (L.auto) h.textContent = '자동 가사 · ' + (offsetPending ? '싱크 맞추는 중' : '싱크 ' + (offset >= 0 ? '+' : '') + offset.toFixed(1) + '초');
+      else if (L.lines.length) h.textContent = '직접 넣은 가사';
+      else h.textContent = '노래방처럼 하이라이트';
+    }
+
     var lyricsPanel = document.getElementById('lyricsPanel');
     var lineEls = [];
     function renderLyrics() {
@@ -323,7 +476,9 @@
       if (L.lines.length === 0) {
         var e = document.createElement('div');
         e.className = 'lyric-empty';
-        e.innerHTML = '아직 가사가 없어요.<br>위의 <b>가사 편집</b>으로 가사를 붙여넣고,<br><b>탭 싱크</b>로 타이밍을 맞춰보세요!';
+        e.innerHTML = L.loading ? '가사를 불러오는 중… 🎵'
+          : L.notFound ? '이 곡은 자동 가사를 찾지 못했어요.<br>위의 <b>가사 편집</b>으로 직접 넣고,<br><b>탭 싱크</b>로 타이밍을 맞출 수 있어요.'
+          : '아직 가사가 없어요.<br>위의 <b>가사 편집</b>으로 가사를 붙여넣고,<br><b>탭 싱크</b>로 타이밍을 맞춰보세요!';
         lyricsPanel.appendChild(e);
         return;
       }
@@ -336,6 +491,12 @@
         lyricsPanel.appendChild(d);
         lineEls.push(d);
       });
+      if (L.auto) {
+        var src = document.createElement('div');
+        src.className = 'lyric-src';
+        src.textContent = '자동 가사: LRCLIB 공개 가사 DB · 어긋나면 [싱크 조절]';
+        lyricsPanel.appendChild(src);
+      }
       refreshSyncTags();
     }
 
@@ -387,15 +548,15 @@
       curSong = {t: g.songs[si].t, v: g.songs[si].v, groupKo: g.ko};
       document.getElementById('pTitle').textContent = curSong.t;
       document.getElementById('pGroup').textContent = g.ko + ' · ' + g.en;
-      L = loadLyrics(curSong.v);
-      lastActive = -1;
       exitSync();
-      renderLyrics();
+      exitAdjust();
+      loadSongLyrics(g, g.songs[si]);
       showView(playerView);
       loadVideo(curSong.v);
     }
     document.getElementById('playerBack').addEventListener('click', function() {
       exitSync();
+      exitAdjust();
       showView(songsView);
     });
 
@@ -411,14 +572,27 @@
     document.getElementById('editSave').addEventListener('click', function() {
       var raw = document.getElementById('lyricInput').value;
       var lines = raw.split('\n').map(function(s) { return s.trim(); }).filter(function(s) { return s.length > 0; });
-      // 기존 타임스탬프는 줄 수/내용이 같을 때만 유지, 아니면 초기화
+      editorOverlay.classList.add('hidden');
+      exitAdjust();
+      if (lines.length === 0) {   // 모두 지우면 직접 넣은 가사를 없애고 자동 가사로 돌아감
+        localStorage.removeItem(lyricKey(curSong.v));
+        var gi = GROUPS.findIndex(function(g) { return g.ko === curSong.groupKo; });
+        var song = GROUPS[gi].songs.find(function(s) { return s.v === curSong.v; });
+        loadSongLyrics(GROUPS[gi], song);
+        return;
+      }
+      // 기존 타임스탬프는 줄 수/내용이 같을 때만 유지(자동 가사였다면 영상 시간으로 바꿔 저장), 아니면 초기화
       var keep = (lines.length === L.lines.length && lines.every(function(x, i) { return x === L.lines[i]; }));
-      L.lines = lines;
-      L.times = keep ? L.times : lines.map(function() { return null; });
+      var wasAuto = L.auto, off = offset;
+      var times = keep
+        ? L.times.map(function(t) { return t == null ? null : (wasAuto ? Math.max(0, t + off) : t); })
+        : lines.map(function() { return null; });
+      L = {lines: lines, times: times, auto: false};
+      offset = 0; offsetPending = false;
       saveLyrics();
       lastActive = -1;
       renderLyrics();
-      editorOverlay.classList.add('hidden');
+      updateLyricHint();
     });
 
     // ---------- 탭 싱크 ----------
@@ -444,8 +618,48 @@
       syncBar.classList.remove('show');
       lineEls.forEach(function(el) { el.classList.remove('next'); });
     }
-    syncBtn.addEventListener('click', function() { syncMode ? exitSync() : enterSync(); });
+    syncBtn.addEventListener('click', function() {
+      if (L.auto) { adjMode ? exitAdjust() : enterAdjust(); return; }
+      syncMode ? exitSync() : enterSync();
+    });
     document.getElementById('syncDone').addEventListener('click', exitSync);
+
+    // ---------- 자동 가사 싱크 조절 ----------
+    var adjMode = false;
+    var adjBar = document.getElementById('adjBar');
+    function enterAdjust() {
+      adjMode = true;
+      syncBtn.classList.add('on');
+      adjBar.classList.add('show');
+      updateAdjInfo();
+    }
+    function exitAdjust() {
+      adjMode = false;
+      syncBtn.classList.remove('on');
+      adjBar.classList.remove('show');
+    }
+    function updateAdjInfo() {
+      document.getElementById('adjInfo').innerHTML =
+        '지금 싱크: <b>' + (offsetPending ? '맞추는 중' : (offset >= 0 ? '+' : '') + offset.toFixed(1) + '초') + '</b><br>' +
+        '노래를 들으며 <b>지금 부르는 줄을 누르면</b> 바로 맞춰져요.<br>' +
+        '가사가 노래보다 먼저 나오면 ▶, 늦게 나오면 ◀';
+    }
+    function setOffset(o) {
+      offset = Math.round(o * 10) / 10;
+      offsetPending = false;
+      saveOffset();
+      lastActive = -1;
+      updateLyricHint();
+      updateAdjInfo();
+    }
+    document.getElementById('adjMinus').addEventListener('click', function() { setOffset(offset - 0.5); });
+    document.getElementById('adjPlus').addEventListener('click', function() { setOffset(offset + 0.5); });
+    document.getElementById('adjAuto').addEventListener('click', function() {
+      localStorage.removeItem(offsetKey(curSong.v));
+      offset = 0; offsetPending = true; lastActive = -1;
+      updateLyricHint(); updateAdjInfo();
+    });
+    document.getElementById('adjDone').addEventListener('click', exitAdjust);
 
     function updateSyncInfo() {
       var info = document.getElementById('syncInfo');
@@ -486,6 +700,11 @@
 
     // 가사 줄 클릭: 싱크 모드면 그 줄에 현재시간 찍기, 재생 모드면 그 지점으로 이동
     function onLineClick(i) {
+      if (L.auto) {   // 자동 가사: 조절 중이면 '지금 이 줄'로 싱크 맞춤, 아니면 그 줄로 이동
+        if (adjMode) setOffset(curTime() - L.times[i]);
+        else seekTo(Math.max(0, L.times[i] + offset));
+        return;
+      }
       if (syncMode) {
         stampLine(i, curTime());
         syncIdx = i + 1;
@@ -498,14 +717,19 @@
 
     // ---------- 하이라이트 루프 ----------
     setInterval(function() {
-      if (!playerView.classList.contains('hidden')) updateHighlight(curTime());
+      if (playerView.classList.contains('hidden')) return;
+      tryAutoOffset();
+      updateHighlight(curTime() - (L.auto ? offset : 0));
     }, 120);
 
     // 테스트/디버그용 노출
     window.__kpop = {
       get L() { return L; }, updateHighlight: updateHighlight, currentIndex: currentIndex,
       renderLyrics: renderLyrics, enterSync: enterSync, get lineEls() { return lineEls; },
-      openSong: openSong, get syncIdx() { return syncIdx; }
+      openSong: openSong, get syncIdx() { return syncIdx; },
+      get offset() { return offset; }, get offsetPending() { return offsetPending; },
+      setOffset: setOffset, enterAdjust: enterAdjust, onLineClick: onLineClick,
+      titleCandidates: titleCandidates, parseLRC: parseLRC
     };
 
     showView(groupsView);
